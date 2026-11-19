@@ -185,3 +185,21 @@ table.compact th, table.compact td { padding: 0.3rem 0.5rem; font-size: 0.83rem;
   font-size: 0.84rem;
 }
 .chip:hover { background: #dfe9fb; }
+
+.day-picker { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.day-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #fbfcfe;
+  font-size: 0.86rem;
+  cursor: pointer;
+}
+.day-chip input { accent-color: var(--accent); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.issue-details { margin: 0.8rem 0; }
+.issue-details summary { cursor: pointer; color: var(--accent); font-size: 0.9rem; }
+.issue-details .table-scroll { margin-top: 0.5rem; }

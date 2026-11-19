@@ -60,8 +60,40 @@ CREATE TABLE IF NOT EXISTS previews (
     consumed_at            TEXT
 );
 
+-- A rehearsal freezes a candidate settlement contract together with the
+-- settlement contract version it started from.  Verification results are kept
+-- per selected day; the current day revision decides whether a stored result
+-- is still valid (see railapp.rehearsal).
+CREATE TABLE IF NOT EXISTS rehearsals (
+    id                          TEXT PRIMARY KEY,
+    candidate_columns           TEXT NOT NULL,
+    candidate_fingerprint       TEXT NOT NULL,
+    base_settlement_version     INTEGER NOT NULL,
+    base_settlement_fingerprint TEXT NOT NULL,
+    created_at                  TEXT NOT NULL,
+    enabled_at                  TEXT,
+    enabled_version             INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS rehearsal_days (
+    rehearsal_id      TEXT NOT NULL REFERENCES rehearsals(id) ON DELETE CASCADE,
+    day               TEXT NOT NULL,
+    state             TEXT NOT NULL,
+    verified_rev      INTEGER,
+    missing_columns   TEXT NOT NULL DEFAULT '[]',
+    issues_json       TEXT NOT NULL DEFAULT '[]',
+    issue_count       INTEGER NOT NULL DEFAULT 0,
+    bad_row_count     INTEGER NOT NULL DEFAULT 0,
+    row_count         INTEGER,
+    issues_truncated  INTEGER NOT NULL DEFAULT 0,
+    error             TEXT,
+    verified_at       TEXT,
+    PRIMARY KEY (rehearsal_id, day)
+);
+
 CREATE INDEX IF NOT EXISTS idx_publications_day ON publications(day, rev);
 CREATE INDEX IF NOT EXISTS idx_previews_expiry ON previews(expires_at);
+CREATE INDEX IF NOT EXISTS idx_rehearsal_days_day ON rehearsal_days(day);
 """
 
 PREVIEW_TTL_SECONDS = 2 * 60 * 60
@@ -246,3 +278,108 @@ def wait_for_write_lock(conn, attempts=200, delay=0.05):
         except sqlite3.OperationalError:
             time.sleep(delay)
     raise sqlite3.OperationalError("database is locked")
+
+
+# ----------------------------------------------------------------------
+# rehearsal (candidate settlement contract)
+# ----------------------------------------------------------------------
+def create_rehearsal(conn, *, rehearsal_id, columns, base_settlement):
+    conn.execute(
+        """INSERT INTO rehearsals (id, candidate_columns, candidate_fingerprint,
+                                   base_settlement_version, base_settlement_fingerprint,
+                                   created_at, enabled_at, enabled_version)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)""",
+        (
+            rehearsal_id,
+            json.dumps(columns, ensure_ascii=False),
+            domain.fingerprint(columns),
+            base_settlement["version"],
+            base_settlement["fingerprint"],
+            iso(utcnow()),
+        ),
+    )
+
+
+def set_rehearsal_day(conn, rehearsal_id, day, result):
+    missing = result.get("missing_columns") or []
+    issues = result.get("issues") or []
+    conn.execute(
+        """INSERT INTO rehearsal_days
+           (rehearsal_id, day, state, verified_rev, missing_columns, issues_json,
+            issue_count, bad_row_count, row_count, issues_truncated, error, verified_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(rehearsal_id, day) DO UPDATE SET
+               state = excluded.state,
+               verified_rev = excluded.verified_rev,
+               missing_columns = excluded.missing_columns,
+               issues_json = excluded.issues_json,
+               issue_count = excluded.issue_count,
+               bad_row_count = excluded.bad_row_count,
+               row_count = excluded.row_count,
+               issues_truncated = excluded.issues_truncated,
+               error = excluded.error,
+               verified_at = excluded.verified_at""",
+        (
+            rehearsal_id,
+            day,
+            result["state"],
+            result.get("verified_rev"),
+            json.dumps(missing, ensure_ascii=False),
+            json.dumps(issues, ensure_ascii=False),
+            result.get("issue_count", len(issues)),
+            result.get("bad_row_count", 0),
+            result.get("row_count"),
+            1 if result.get("issues_truncated") else 0,
+            result.get("error"),
+            iso(utcnow()),
+        ),
+    )
+
+
+def list_rehearsals(conn):
+    rows = conn.execute("SELECT * FROM rehearsals ORDER BY created_at DESC, id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_rehearsal(conn, rehearsal_id):
+    row = conn.execute("SELECT * FROM rehearsals WHERE id = ?", (rehearsal_id,)).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["candidate_columns"] = json.loads(item["candidate_columns"])
+    return item
+
+
+def list_rehearsal_days(conn, rehearsal_id):
+    rows = conn.execute(
+        """SELECT * FROM rehearsal_days WHERE rehearsal_id = ? ORDER BY day""",
+        (rehearsal_id,),
+    ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["missing_columns"] = json.loads(item["missing_columns"])
+        item["issues"] = json.loads(item["issues_json"])
+        item.pop("issues_json", None)
+        item["issues_truncated"] = bool(item["issues_truncated"])
+        items.append(item)
+    return items
+
+
+def get_active_rehearsal(conn):
+    row = conn.execute(
+        "SELECT * FROM rehearsals WHERE enabled_at IS NOT NULL ORDER BY enabled_at DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def mark_rehearsal_enabled(conn, rehearsal_id, version):
+    conn.execute(
+        "UPDATE rehearsals SET enabled_at = ?, enabled_version = ? WHERE id = ?",
+        (iso(utcnow()), version, rehearsal_id),
+    )
+
+
+def delete_rehearsal(conn, rehearsal_id):
+    conn.execute("DELETE FROM rehearsal_days WHERE rehearsal_id = ?", (rehearsal_id,))
+    conn.execute("DELETE FROM rehearsals WHERE id = ?", (rehearsal_id,))

@@ -17,6 +17,7 @@ from flask import (
 from . import convert, db, domain
 from .errors import AppError, NotFound, Unprocessable
 from .publisher import Service
+from .rehearsal import RehearsalService
 from .storage import BlobStore, verify_publications
 
 
@@ -63,7 +64,9 @@ def create_app(config=None):
         return db.connect(db_path)
 
     service = Service(get_conn, store)
+    rehearsal_service = RehearsalService(get_conn, store)
     app.extensions["service"] = service
+    app.extensions["rehearsal_service"] = rehearsal_service
     app.extensions["get_conn"] = get_conn
 
     # ------------------------------------------------------------------
@@ -225,6 +228,27 @@ def create_app(config=None):
             abort(404)
         return render_template("day.html", detail=detail)
 
+    @app.get("/rehearsal")
+    def rehearsal_page():
+        state = rehearsal_service.state()
+        conn = get_conn()
+        try:
+            contracts = db.get_contracts(conn)
+            days = db.list_days(conn, limit=60)
+        finally:
+            conn.close()
+        return render_template(
+            "rehearsal.html",
+            state=state,
+            contracts=contracts,
+            days=days,
+            candidate_text=(
+                domain.format_contract_text(state["rehearsal"]["candidate_columns"])
+                if state["rehearsal"]
+                else domain.format_contract_text(contracts["settlement"]["columns"])
+            ),
+        )
+
     # ------------------------------------------------------------------
     # API
     # ------------------------------------------------------------------
@@ -261,6 +285,14 @@ def create_app(config=None):
     @app.post("/api/previews/<preview_id>/confirm")
     def api_confirm(preview_id):
         status, payload = service.confirm(preview_id)
+        if status == 201:
+            # The release is already committed.  Re-check any rehearsal that
+            # selected this day, best-effort: a verification problem must never
+            # turn a successful day-end publish into an error.
+            try:
+                rehearsal_service.on_day_published(payload["day"])
+            except Exception:  # noqa: BLE001 - publish must not be affected
+                app.logger.exception("rehearsal re-verification failed after publish")
         return jsonify(payload), status
 
     @app.get("/api/days")
@@ -295,6 +327,45 @@ def create_app(config=None):
         finally:
             conn.close()
         return jsonify(updated)
+
+    # ------------------------------------------------------------------
+    # candidate settlement contract rehearsal
+    # ------------------------------------------------------------------
+    @app.get("/api/rehearsal")
+    def api_rehearsal_state():
+        return jsonify(rehearsal_service.state())
+
+    @app.get("/api/rehearsal/history")
+    def api_rehearsal_history():
+        return jsonify({"rehearsals": rehearsal_service.history()})
+
+    @app.post("/api/rehearsal")
+    def api_rehearsal_create():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            raise AppError("请求体必须是 JSON 对象", code="bad_rehearsal")
+        columns = body.get("columns")
+        if isinstance(columns, str):
+            columns = domain.parse_contract_text(columns)
+        if columns is None:
+            raise AppError("请求体必须包含候选契约 columns", code="bad_rehearsal")
+        status, payload = rehearsal_service.create(columns, body.get("days"))
+        return jsonify(payload), status
+
+    @app.post("/api/rehearsal/<rehearsal_id>/days/<day>/reverify")
+    def api_rehearsal_reverify_day(rehearsal_id, day):
+        status, payload = rehearsal_service.reverify_day(rehearsal_id, day)
+        return jsonify(payload), status
+
+    @app.post("/api/rehearsal/<rehearsal_id>/reverify")
+    def api_rehearsal_reverify(rehearsal_id):
+        status, payload = rehearsal_service.reverify_all(rehearsal_id)
+        return jsonify(payload), status
+
+    @app.post("/api/rehearsal/<rehearsal_id>/enable")
+    def api_rehearsal_enable(rehearsal_id):
+        status, payload = rehearsal_service.enable(rehearsal_id)
+        return jsonify(payload), status
 
     @app.get("/api/health")
     def api_health():

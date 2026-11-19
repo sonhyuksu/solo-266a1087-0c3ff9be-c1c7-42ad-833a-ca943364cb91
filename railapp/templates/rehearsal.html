@@ -1,0 +1,153 @@
+{% extends "base.html" %}
+{% block title %}换版演练 · 日结发布台{% endblock %}
+{% block content %}
+<section class="panel">
+  <h1>结算系统换版演练</h1>
+  <p class="muted">
+    在网页保存一份<strong>候选结算列契约</strong>，选择 1～7 个已发布日期，用各日当前正式版的
+    原件试跑。核验只读发布记录与原件，<strong>不写任何已发布文件</strong>；
+    即使候选契约不兼容或核验失败，日结仍按现行契约照常发布。
+  </p>
+  <p class="muted">
+    入选日期一旦改版，旧核验结论自动失效并标为“待复验”，可单独重验该日。
+    只有所选各日的当前正式版全部通过、且现行结算契约仍是演练开始时的版本，
+    才能启用候选契约。启用失败保留现行契约，启用成功也不改动已发布文件。
+  </p>
+
+  {% if state.active %}
+  <div class="alert warn">
+    <strong>已启用候选契约</strong>：结算 v{{ state.active.version }}，指纹
+    <code>{{ state.active.fingerprint[:12] }}…</code>（{{ state.active.enabled_at }}）。
+    后续新发布按此契约生成，历史文件不变。
+  </div>
+  {% endif %}
+
+  <div class="summary-grid">
+    <div class="summary-card">
+      <div class="summary-label">现行结算契约</div>
+      <div class="summary-value">v{{ contracts.settlement.version }}</div>
+    </div>
+    <div class="summary-card">
+      <div class="summary-label">候选契约</div>
+      <div class="summary-value">
+        {% if state.rehearsal %}{{ state.rehearsal.candidate_fingerprint[:12] }}…{% else %}未保存{% endif %}
+      </div>
+    </div>
+    <div class="summary-card {{ 'ok' if state.can_enable else '' }}">
+      <div class="summary-label">可启用</div>
+      <div class="summary-value">{{ "是" if state.can_enable else "否" }}</div>
+    </div>
+  </div>
+
+  <form id="rehearsal-form" class="contract-form">
+    <div class="field">
+      <label for="candidate">候选结算列契约（每行 <code>列名,integer|text</code>，行序即列序）</label>
+      <textarea id="candidate" name="candidate" rows="10" spellcheck="false">{{ candidate_text }}</textarea>
+      <p class="hint">草稿仅保存在本次演练记录中，不会修改现行结算契约。</p>
+    </div>
+    <div class="field">
+      <label>选择已发布日期（1～7 个）</label>
+      {% if days %}
+      <div class="day-picker">
+        {% for d in days %}
+        <label class="day-chip">
+          <input type="checkbox" name="day" value="{{ d.day }}">
+          <span>{{ d.day }} · r{{ d.current_rev }}</span>
+        </label>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p class="empty">还没有已发布日期，无法演练。</p>
+      {% endif %}
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="button" {% if not days %}disabled{% endif %}>保存候选契约并试跑</button>
+      <span id="rehearsal-status" class="status" role="status"></span>
+    </div>
+  </form>
+</section>
+
+{% if state.rehearsal %}
+<section class="panel" id="rehearsal-result"
+         data-rehearsal-id="{{ state.rehearsal.id }}"
+         data-reverify-url="{{ url_for('api_rehearsal_reverify', rehearsal_id=state.rehearsal.id) }}"
+         data-enable-url="{{ url_for('api_rehearsal_enable', rehearsal_id=state.rehearsal.id) }}">
+  <h2>最近一次演练</h2>
+  <p class="muted">
+    保存于 {{ state.rehearsal.created_at }} · 候选指纹
+    <code>{{ state.rehearsal.candidate_fingerprint[:12] }}…</code> ·
+    演练开始时的结算契约 v{{ state.rehearsal.base_settlement_version }}
+  </p>
+  <div class="table-scroll">
+    <table class="grid" id="rehearsal-days">
+      <thead>
+        <tr>
+          <th>日期</th><th>状态</th><th>核验修订号</th><th>当前修订</th>
+          <th>缺列</th><th>类型错误</th><th>说明</th><th></th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for item in state.days %}
+        <tr data-day="{{ item.day }}" data-state="{{ item.state }}">
+          <td>{{ item.day }}</td>
+          <td><span class="badge {{ 'ok' if item.state == 'passed' else 'warn' }}">
+            {{ "通过" if item.state == "passed" else "待复验" }}
+          </span></td>
+          <td>{{ ("r" ~ item.verified_rev) if item.verified_rev else "—" }}</td>
+          <td>{{ ("r" ~ item.current_rev) if item.current_rev else "—" }}</td>
+          <td>{% if item.missing_columns %}{{ item.missing_columns|join("、") }}{% else %}—{% endif %}</td>
+          <td>{{ item.bad_row_count if item.bad_row_count else "—" }}</td>
+          <td class="note">{{ item.note }}</td>
+          <td>
+            {% if item.current_rev %}
+            <button type="button" class="button small ghost reverify-day" data-day="{{ item.day }}">重验该日</button>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {% for item in state.days %}
+    {% if item.issues %}
+    <details class="issue-details">
+      <summary>{{ item.day }} 的类型错误明细（{{ item.issue_count }} 条{% if item.issues_truncated %}，仅显示前 {{ item.issues|length }} 条{% endif %}）</summary>
+      <div class="table-scroll">
+        <table class="grid compact">
+          <thead><tr><th>数据行</th><th>文件行号</th><th>列</th><th>值</th><th>原因</th></tr></thead>
+          <tbody>
+          {% for issue in item.issues %}
+            <tr>
+              <td>{{ issue.row }}</td><td>{{ issue.line }}</td><td>{{ issue.column }}</td>
+              <td class="mono">{{ issue.value }}</td><td>{{ issue.reason }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+    {% endif %}
+  {% endfor %}
+
+  <div class="form-actions publish-actions">
+    {% if state.rehearsal.enabled_at %}
+    <button type="button" class="button" disabled>该候选契约已于 {{ state.rehearsal.enabled_at }} 启用</button>
+    {% else %}
+    <button type="button" id="enable-button" class="button primary"
+            {% if not state.can_enable %}disabled{% endif %}>启用候选契约</button>
+    {% endif %}
+    <button type="button" id="reverify-all" class="button ghost">全部重验</button>
+    <span id="rehearsal-action-status" class="status" role="status"></span>
+  </div>
+  {% if state.blocked_reasons %}
+  <ul class="problems">
+    {% for reason in state.blocked_reasons %}<li>{{ reason }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='rehearsal.js') }}"></script>
+{% endblock %}
